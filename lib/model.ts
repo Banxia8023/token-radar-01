@@ -532,6 +532,18 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
   return { board, radar };
 }
 
+/** One field out of a record, or a refusal naming the field and the record it came from. */
+function field<T>(record: Record<string, unknown>, key: string, where: string, ok: (v: unknown) => v is T): T {
+  const v = record[key];
+  if (!ok(v)) throw new SnapshotError(`${where} has no usable ${key}`);
+  return v;
+}
+
+const isStr = (v: unknown): v is string => typeof v === 'string';
+const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const isStrList = (v: unknown): v is string[] => Array.isArray(v) && v.every((c) => typeof c === 'string');
+
 /** The snapshot out of a file's text, refused unless it is the shape the model scores. */
 export function parseSnapshot(text: string): Snapshot {
   let raw: unknown;
@@ -540,57 +552,61 @@ export function parseSnapshot(text: string): Snapshot {
   } catch {
     throw new SnapshotError('snapshot.json is not JSON');
   }
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new SnapshotError('snapshot.json is not a JSON object');
-  const o = raw as Record<string, unknown>;
-  if (typeof o.as_of !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(o.as_of)) throw new SnapshotError('snapshot.json has no as_of date');
-  if (typeof o.source !== 'string') throw new SnapshotError('snapshot.json has no source');
-  if (typeof o.floor_usd !== 'number' || !Number.isSafeInteger(o.floor_usd) || o.floor_usd <= 0) throw new SnapshotError('snapshot.json has no floor_usd');
-  if (!Array.isArray(o.protocols)) throw new SnapshotError('snapshot.json has no protocols array');
-  if (!Array.isArray(o.watchlist) || o.watchlist.some((s) => typeof s !== 'string')) throw new SnapshotError('snapshot.json has no watchlist of slugs');
-  const protocols = o.protocols.map((v, i) => {
-    if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new SnapshotError(`snapshot.json's protocol ${i} is not an object`);
-    const p = v as Record<string, unknown>;
-    if (typeof p.slug !== 'string' || typeof p.name !== 'string' || typeof p.tvl_usd !== 'number' || !Number.isFinite(p.tvl_usd)) {
-      throw new SnapshotError(`snapshot.json's protocol ${i} lacks a slug, a name or a TVL`);
-    }
+  if (!isObj(raw)) throw new SnapshotError('snapshot.json is not a JSON object');
+  const asOf = field(raw, 'as_of', 'snapshot.json', isStr);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(asOf)) throw new SnapshotError('snapshot.json has no as_of date');
+  const source = field(raw, 'source', 'snapshot.json', isStr);
+  const floor = field(raw, 'floor_usd', 'snapshot.json', isNum);
+  if (!Number.isSafeInteger(floor) || floor <= 0) throw new SnapshotError('snapshot.json has no floor_usd');
+  if (!Array.isArray(raw.protocols)) throw new SnapshotError('snapshot.json has no protocols array');
+  if (!isStrList(raw.watchlist)) throw new SnapshotError('snapshot.json has no watchlist of slugs');
+  const protocols: SnapshotProtocol[] = raw.protocols.map((v, i) => {
+    const where = `snapshot.json's protocol ${i}`;
+    if (!isObj(v)) throw new SnapshotError(`${where} is not an object`);
+    const slug = field(v, 'slug', where, isStr);
+    const name = field(v, 'name', where, isStr);
+    const tvl = field(v, 'tvl_usd', where, isNum);
+    const chains = Array.isArray(v.chains) ? v.chains.filter((c): c is string => typeof c === 'string') : [];
+    const optNum = (key: string): number | null => (typeof v[key] === 'number' && Number.isFinite(v[key]) ? (v[key] as number) : null);
+    const optStr = (key: string): string | null => (typeof v[key] === 'string' ? (v[key] as string) : null);
     return {
-      slug: p.slug,
-      name: p.name,
-      category: typeof p.category === 'string' ? p.category : null,
-      chains: Array.isArray(p.chains) ? p.chains.filter((c): c is string => typeof c === 'string') : [],
-      tvl_usd: p.tvl_usd,
-      change_7d: typeof p.change_7d === 'number' && Number.isFinite(p.change_7d) ? p.change_7d : null,
-      mcap_usd: typeof p.mcap_usd === 'number' && Number.isFinite(p.mcap_usd) ? p.mcap_usd : null,
-      listed_at: typeof p.listed_at === 'string' ? p.listed_at : null,
-      gecko_id: typeof p.gecko_id === 'string' ? p.gecko_id : null,
-      symbol: typeof p.symbol === 'string' ? p.symbol : null,
+      slug,
+      name,
+      category: typeof v.category === 'string' ? v.category : null,
+      chains,
+      tvl_usd: tvl,
+      change_7d: optNum('change_7d'),
+      mcap_usd: optNum('mcap_usd'),
+      listed_at: optStr('listed_at'),
+      gecko_id: optStr('gecko_id'),
+      symbol: optStr('symbol'),
     };
   });
-  return {
-    as_of: o.as_of,
-    source: o.source,
-    floor_usd: o.floor_usd,
-    protocols,
-    watchlist: o.watchlist as string[],
-  };
+  return { as_of: asOf, source, floor_usd: floor, protocols, watchlist: raw.watchlist };
 }
 
-/** Why a board is not one the gate will take, or null: coverage, ranks, order, one shared implied value, and farm steps. */
+/** Why a board is not one the gate will take, or null. Each rule names the first row that breaks it. */
 export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null {
-  const slugs = new Set(board.map((r) => r.slug));
-  const missing = snapshot.watchlist.filter((s) => !slugs.has(s));
-  if (missing.length > 0) return `the board misses ${missing.length} watchlist slug${missing.length === 1 ? '' : 's'}: ${missing.slice(0, 5).join(', ')}`;
-  const ranks = board.map((r) => r.rank).sort((a, b) => a - b);
-  for (let i = 0; i < ranks.length; i++) if (ranks[i] !== i + 1) return `rank ${i + 1} is ${ranks[i]}`;
-  for (let i = 1; i < board.length; i++) if (board[i]!.implied_value_usd > board[i - 1]!.implied_value_usd) return `row ${i + 1} outranks row ${i} on implied value`;
+  const onBoard = new Set(board.map((r) => r.slug));
+  const absent = snapshot.watchlist.filter((s) => !onBoard.has(s));
+  if (absent.length > 0) return `the board is missing ${absent.length} watchlist slug${absent.length === 1 ? '' : 's'}: ${absent.slice(0, 5).join(', ')}`;
+  for (let i = 0; i < board.length; i++) {
+    if (board[i]!.rank !== i + 1) return `the row at position ${i + 1} carries rank ${board[i]!.rank}`;
+  }
+  for (let i = 1; i < board.length; i++) {
+    if (board[i]!.implied_value_usd > board[i - 1]!.implied_value_usd) {
+      return `${board[i]!.slug} is ranked below ${board[i - 1]!.slug} but carries a higher implied value`;
+    }
+  }
   if (board.length >= 2 && board[0]!.implied_value_usd === board[board.length - 1]!.implied_value_usd) {
-    return `all ${board.length} rows share the same implied value $${board[0]!.implied_value_usd}: a board that ranks nothing by value is not a ranking`;
+    return `every row carries the same implied value $${board[0]!.implied_value_usd}: a board that ranks nothing by value is not a ranking`;
   }
   for (const r of board) {
-    const steps = r.farm_steps;
-    if (steps.length < 3 || steps.length > 12) return `${r.slug} has ${steps.length} farm steps`;
-    for (const s of steps) if (s.length < 20 || s.length > 600) return `${r.slug} has a farm step of ${s.length} characters`;
     if (!Number.isSafeInteger(r.implied_value_usd) || r.implied_value_usd <= 0) return `${r.slug} has implied value ${r.implied_value_usd}`;
+    if (r.farm_steps.length < 3 || r.farm_steps.length > 12) return `${r.slug} has ${r.farm_steps.length} farm steps`;
+    for (const s of r.farm_steps) {
+      if (s.length < 20 || s.length > 600) return `${r.slug} has a farm step of ${s.length} characters`;
+    }
   }
   return null;
 }
